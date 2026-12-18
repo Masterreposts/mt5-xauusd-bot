@@ -8,6 +8,8 @@ DATA_DIR = ROOT / "data"
 REPORTS_DIR = DATA_DIR / "reports"
 COLLECTED_DIR = DATA_DIR / "collected"
 ML_DIR = DATA_DIR / "ml"
+STATE_DIR = DATA_DIR / "state"
+BACKTEST_DIR = DATA_DIR / "backtest"
 
 
 def ensure_dir(path: Path) -> Path:

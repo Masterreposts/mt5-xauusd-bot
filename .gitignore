@@ -39,6 +39,9 @@ data/ml/*
 !data/ml/.gitkeep
 data/reports/*
 !data/reports/.gitkeep
+data/state/
+data/backtest/*
+!data/backtest/.gitkeep
 !data/reports/optimized_multi_strategy_performance_20250830_013000.json
 *.csv
 

@@ -1,0 +1,32 @@
+app = "gold-scalper-orchestrator"
+primary_region = "fra"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  TRADING_SYMBOL = "XAUUSD"
+  STATE_DB = "/data/state.db"
+  RISK_PER_TRADE = "0.005"
+  MAX_DAILY_LOSS = "0.03"
+  MAX_POSITIONS = "3"
+  MAX_TOTAL_LOTS = "0.30"
+  MIN_CONFIDENCE = "0.55"
+  SESSION_START_UTC = "6"
+  SESSION_END_UTC = "20"
+
+[[mounts]]
+  source = "gold_state"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "suspend"
+  auto_start_machines = true
+  min_machines_running = 1
+
+[[vm]]
+  memory = "512mb"
+  cpu_kind = "shared"
+  cpus = 1
