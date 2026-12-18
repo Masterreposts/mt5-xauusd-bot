@@ -1,7 +1,7 @@
 import MetaTrader5 as mt5
 import pandas as pd
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any
 from mt5bot.config import MT5_SETTINGS, TRADING_SETTINGS
 
@@ -88,7 +88,7 @@ class MT5Connector:
             }
             
         except Exception as e:
-            self.logger.error(f"Error getting account info: {e}")
+            self.logger.error(f"Error getting account info for {e}")
             return None
     
     def get_symbol_info(self, symbol: str) -> Optional[Dict[str, Any]]:
@@ -143,21 +143,6 @@ class MT5Connector:
         """
         if not self.is_connected():
             self.logger.error("Not connected to MT5")
-            return None
-        
-        # Map timeframe strings to MT5 constants
-        timeframe_map = {
-            'M1': mt5.TIMEFRAME_M1,
-            'M5': mt5.TIMEFRAME_M5,
-            'M15': mt5.TIMEFRAME_M15,
-            'M30': mt5.TIMEFRAME_M30,
-            'H1': mt5.TIMEFRAME_H1,
-            'H4': mt5.TIMEFRAME_H4,
-            'D1': mt5.TIMEFRAME_D1,
-        }
-        
-        if timeframe not in timeframe_map:
-            self.logger.error(f"Unsupported timeframe: {timeframe}")
             return None
         
         try:
@@ -219,6 +204,42 @@ class MT5Connector:
             self.logger.error(f"Error getting current price for {symbol}: {e}")
             return None
     
+    def get_daily_realized_pnl(self, day_start_utc: datetime) -> Optional[float]:
+        """
+        Sum the profit, swap and commission of deals closed since day_start.
+
+        Args:
+            day_start_utc (datetime): First moment of the trading day
+
+        Returns:
+            Optional[float]: Realized P/L, or None if history is unavailable
+        """
+        if not self.is_connected():
+            return None
+        
+        try:
+            start = day_start_utc
+            if start.tzinfo is not None:
+                start = start.astimezone(timezone.utc).replace(tzinfo=None)
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+            
+            deals = mt5.history_deals_get(start, now)
+            if deals is None:
+                self.logger.error(f"No deal history returned: {mt5.last_error()}")
+                return None
+            
+            total = 0.0
+            for deal in deals:
+                if deal.entry != mt5.DEAL_ENTRY_OUT:
+                    continue
+                total += float(deal.profit) + float(deal.swap) + float(deal.commission)
+            
+            return round(total, 2)
+            
+        except Exception as e:
+            self.logger.error(f"Error reading daily realized P/L: {e}")
+            return None
+    
     def get_positions(self, symbol: str = None) -> Optional[list]:
         """
         Get open positions.
@@ -253,6 +274,7 @@ class MT5Connector:
                     'profit': pos.profit,
                     'sl': pos.sl,
                     'tp': pos.tp,
+                    'time': datetime.fromtimestamp(pos.time),
                     'time': datetime.fromtimestamp(pos.time),
                     'comment': pos.comment,
                 }
