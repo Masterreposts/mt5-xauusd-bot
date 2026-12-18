@@ -1,16 +1,20 @@
 import logging
 from typing import Dict, Any, Optional
 from mt5bot.config import RISK_SETTINGS
+from mt5bot.core.daily_loss import DailyLossTracker
 
 class RiskManager:
     """Implements risk management rules and position sizing."""
     
-    def __init__(self, mt5_connector, trade_manager):
+    def __init__(self, mt5_connector, trade_manager, daily_loss_tracker: Optional[DailyLossTracker] = None):
         self.mt5_connector = mt5_connector
         self.trade_manager = trade_manager
         self.logger = logging.getLogger(__name__)
         self.daily_loss = 0.0
         self.max_drawdown_reached = False
+        self.daily_loss_tracker = daily_loss_tracker or DailyLossTracker(
+            reset_hour_utc=RISK_SETTINGS.get('daily_reset_hour_utc', 0)
+        )
         
     def check_trading_allowed(self, strategy_name: str = None, max_strategy_positions: int = None) -> bool:
         """
@@ -32,10 +36,14 @@ class RiskManager:
             # Get current positions
             positions = self.mt5_connector.get_positions()
             
-            # Check global maximum positions (increased for multi-strategy)
-            global_max_positions = RISK_SETTINGS.get('max_positions', 15)  # Increased from 5 to 15
+            # Check global maximum positions
+            global_max_positions = RISK_SETTINGS.get('max_positions', 3)
             if positions and len(positions) >= global_max_positions:
-                self.logger.warning("Global maximum positions reached")
+                self.logger.warning("Global maximum positions reached: %s/%s", len(positions), global_max_positions)
+                return False
+            
+            # Check total exposure in lots and in open risk
+            if not self._check_exposure_limits(account_info, positions):
                 return False
             
             # Check strategy-specific position limits if provided
@@ -233,12 +241,35 @@ class RiskManager:
             self.logger.error(f"Error updating trailing stops: {e}")
     
     def _check_daily_loss_limit(self, account_info: Dict[str, Any]) -> bool:
-        """Check if daily loss limit is reached."""
+        """Check if the realized loss of the current day reached the limit.
+
+        Only closed trades count. Floating profit of open positions is ignored,
+        because it changes every tick and can flip back before the day ends.
+        The total comes from broker deal history when it is available, and from
+        the persisted tracker otherwise.
+        """
         try:
-            max_daily_loss = account_info['balance'] * RISK_SETTINGS['max_daily_loss']
-            current_loss = abs(min(0, account_info['profit']))
+            balance = float(account_info.get('balance') or 0)
+            if balance <= 0:
+                self.logger.error("No usable balance; blocking new trades")
+                return True
             
-            if current_loss >= max_daily_loss:
+            self.daily_loss_tracker.set_start_balance(balance)
+            
+            broker_total = self._broker_realized_today()
+            if broker_total is not None:
+                self.daily_loss_tracker.sync_from_broker(broker_total)
+            
+            state = self.daily_loss_tracker.snapshot()
+            self.daily_loss = state['loss']
+            max_loss_pct = RISK_SETTINGS['max_daily_loss']
+            limit = balance * max_loss_pct
+            
+            if state['loss'] >= limit:
+                self.logger.warning(
+                    "Daily realized loss limit hit: %.2f of %.2f (%.2f%% of balance), %s closed trades",
+                    state['loss'], limit, max_loss_pct * 100, state['trades'],
+                )
                 return True
             
             return False
@@ -246,6 +277,63 @@ class RiskManager:
         except Exception as e:
             self.logger.error(f"Error checking daily loss limit: {e}")
             return True
+    
+    def _broker_realized_today(self) -> Optional[float]:
+        """Ask the connector for today's closed P/L. None when not available."""
+        getter = getattr(self.mt5_connector, 'get_daily_realized_pnl', None)
+        if not callable(getter):
+            return None
+        try:
+            return getter(self.daily_loss_tracker.day_start_utc())
+        except Exception as e:
+            self.logger.error(f"Error reading broker daily P/L: {e}")
+            return None
+    
+    def record_closed_trade(self, profit: float, ticket: int = None, symbol: str = '') -> float:
+        """Book a closed trade into the daily tracker."""
+        total = self.daily_loss_tracker.record_close(profit, ticket=ticket, symbol=symbol)
+        self.logger.info("Closed trade booked: %.2f. Daily realized total: %.2f", profit, total)
+        return total
+    
+    def _check_exposure_limits(self, account_info: Dict[str, Any], positions) -> bool:
+        """Check the whole book, not just the count of positions."""
+        try:
+            positions = positions or []
+            max_lots = RISK_SETTINGS.get('max_total_lots', 0.30)
+            max_risk = RISK_SETTINGS.get('max_total_risk', 0.02) * float(account_info.get('balance') or 0)
+            
+            total_lots = sum(float(pos.get('volume', 0) or 0) for pos in positions)
+            if total_lots >= max_lots:
+                self.logger.warning("Exposure cap reached: %.2f lots of %.2f", total_lots, max_lots)
+                return False
+            
+            open_risk = 0.0
+            for pos in positions:
+                open_risk += self._position_risk(pos)
+            
+            if max_risk > 0 and open_risk >= max_risk:
+                self.logger.warning("Open risk cap reached: %.2f of %.2f", open_risk, max_risk)
+                return False
+            
+            return True
+            
+        except Exception as e:
+            self.logger.error(f"Error checking exposure limits: {e}")
+            return False
+    
+    def _position_risk(self, position: Dict[str, Any]) -> float:
+        """Money at risk if the stop of one position is hit. Zero without a stop."""
+        try:
+            stop = float(position.get('sl') or 0)
+            entry = float(position.get('price_open') or 0)
+            volume = float(position.get('volume') or 0)
+            if stop <= 0 or entry <= 0 or volume <= 0:
+                return 0.0
+            symbol_info = self.mt5_connector.get_symbol_info(position['symbol'])
+            contract = float(symbol_info['contract_size']) if symbol_info else 100.0
+            return abs(entry - stop) * contract * volume
+        except Exception:
+            return 0.0
     
     def _check_max_drawdown(self, account_info: Dict[str, Any]) -> bool:
         """Check if maximum drawdown is reached."""
@@ -384,6 +472,10 @@ class RiskManager:
                 'total_positions': len(positions or []),
                 'total_volume': total_volume,
                 'daily_loss_limit': account_info['balance'] * RISK_SETTINGS['max_daily_loss'],
+                'daily_realized': self.daily_loss_tracker.realized,
+                'daily_closed_trades': self.daily_loss_tracker.snapshot()['trades'],
+                'max_positions': RISK_SETTINGS.get('max_positions', 3),
+                'max_total_lots': RISK_SETTINGS.get('max_total_lots', 0.30),
                 'max_drawdown_limit': account_info['balance'] * RISK_SETTINGS['max_drawdown'],
                 'risk_per_trade': RISK_SETTINGS['risk_per_trade'],
             }

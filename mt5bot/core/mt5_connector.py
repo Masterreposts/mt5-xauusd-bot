@@ -275,7 +275,6 @@ class MT5Connector:
                     'sl': pos.sl,
                     'tp': pos.tp,
                     'time': datetime.fromtimestamp(pos.time),
-                    'time': datetime.fromtimestamp(pos.time),
                     'comment': pos.comment,
                 }
                 for pos in positions
